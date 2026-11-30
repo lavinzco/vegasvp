@@ -450,7 +450,7 @@ class PaperLedger:
 
 
 # ============================================================
-# 4. 单标的 v0 回测执行器
+# 4. 单标的 v0 回测执行器（支持全样本与左闭右开走步窗口）
 # ============================================================
 class SymbolBacktestV0:
     def __init__(self, symbol: str, cfg: RunConfig) -> None:
@@ -486,6 +486,82 @@ class SymbolBacktestV0:
             self.step(bar, funding_map)
         return self.build_report()
 
+    def _update_indicators_only(self, bar: Bar) -> List[Bar]:
+        """推进 15m 指标与合成 4H Vegas（不触发撮合或账本变动）"""
+        self.vwap.update(bar)
+        self.vp.update(bar)
+        completed_4h = self.synth_4h.push_15m(bar)
+        for b4 in completed_4h:
+            self.vegas.update(b4, close_event_ts=bar.timestamp)
+
+        if self.eval_start_ts is None:
+            if (
+                self.vegas.ready_ts is not None
+                and self.vwap.ready_ts is not None
+                and self.vp.ready_ts is not None
+            ):
+                self.eval_start_ts = max(self.vegas.ready_ts, self.vwap.ready_ts, self.vp.ready_ts)
+        return completed_4h
+
+    def run_window(
+        self,
+        bars_15m: List[Bar],
+        funding_map: Dict[int, float],
+        win_start_ts: int,
+        win_end_ts: int,
+    ) -> Dict[str, Any]:
+        """
+        在 [win_start_ts, win_end_ts) 左闭右开窗口内运行锁定参数回测（规格 v0.1.1）：
+        - 窗口之前（timestamp < win_start_ts）连续预热全部指标，不开仓、不记账。
+        - 紧邻窗口起点的最后一根预热棒上，以空仓态评估跨界 pending，在 win_start_ts 开盘按重置账本成交。
+        - 窗口内直接复用 self.step() 撮合与离场逻辑，杜绝平行引擎。
+        - 窗末未平仓以实际纳入窗口的最后一根 15m（timestamp < win_end_ts）收盘价计入盯市，不强平、不计入已结算笔数。
+        - 窗末最后一根产生的 pending 成交落在 >= win_end_ts，本窗取消。
+        """
+        last_window_bar: Optional[Bar] = None
+        n_bars = len(bars_15m)
+
+        for idx, bar in enumerate(bars_15m):
+            if bar.timestamp >= win_end_ts:
+                break
+
+            next_ts = bars_15m[idx + 1].timestamp if (idx + 1) < n_bars else None
+
+            if bar.timestamp < win_start_ts:
+                self._update_indicators_only(bar)
+                if next_ts is not None and win_start_ts <= next_ts < win_end_ts:
+                    if self.eval_start_ts is not None and bar.timestamp >= self.eval_start_ts:
+                        self.pending = self._evaluate_entry_signal(bar)
+                self.prev_close_15m = bar.close
+                continue
+
+            self.step(bar, funding_map)
+            last_window_bar = bar
+
+        self.pending = None
+
+        open_pos_info: Optional[Dict[str, Any]] = None
+        if self.position is not None and last_window_bar is not None:
+            open_pos_info = {
+                "symbol": self.symbol,
+                "signal_type": self.position.signal_type,
+                "side": "LONG" if self.position.side == 1 else "SHORT",
+                "entry_ts": self.position.entry_ts,
+                "entry_price": self.position.entry_price,
+                "filled_size": self.position.filled_size,
+                "mark_ts": last_window_bar.timestamp,
+                "mark_price": last_window_bar.close,
+                "mtm_unrealized_usd": round(self._calc_unrealized(last_window_bar.close), 2),
+            }
+
+        rep = self.build_report()
+        rep["window_start_ts"] = win_start_ts
+        rep["window_end_ts"] = win_end_ts
+        rep["last_window_bar_ts"] = last_window_bar.timestamp if last_window_bar is not None else None
+        rep["open_position_at_end"] = open_pos_info
+        rep["open_positions_count_at_end"] = 1 if open_pos_info is not None else 0
+        return rep
+
     def step(self, bar: Bar, funding_map: Dict[int, float]) -> None:
         self.last_ts = bar.timestamp
 
@@ -513,20 +589,7 @@ class SymbolBacktestV0:
             self._check_bar_exits(bar, is_entry_bar=just_entered)
 
         # D. 推进 15m 指标与合成 4h Vegas
-        self.vwap.update(bar)
-        self.vp.update(bar)
-        completed_4h = self.synth_4h.push_15m(bar)
-        for b4 in completed_4h:
-            self.vegas.update(b4, close_event_ts=bar.timestamp)
-
-        # 确定正式绩效切分起点：max(Vegas就绪时间, VP/VWAP就绪时间)
-        if self.eval_start_ts is None:
-            if (
-                self.vegas.ready_ts is not None
-                and self.vwap.ready_ts is not None
-                and self.vp.ready_ts is not None
-            ):
-                self.eval_start_ts = max(self.vegas.ready_ts, self.vwap.ready_ts, self.vp.ready_ts)
+        completed_4h = self._update_indicators_only(bar)
 
         # E. Vegas 窄中性带触发即平仓（只记录频率，不改规则）
         if (
@@ -684,6 +747,22 @@ class SymbolBacktestV0:
             return 0.0
         return self.position.side * (mark_price - self.position.entry_price) * self.position.filled_size
 
+    @staticmethod
+    def aggregate_trades(sub: List[TradeRecord]) -> Dict[str, Any]:
+        n = len(sub)
+        if n == 0:
+            return {"trades": 0, "win_rate": 0.0, "expectancy_usd": 0.0, "expectancy_r": 0.0, "net_pnl": 0.0}
+        wins = sum(1 for t in sub if t.net_pnl > 0)
+        net_sum = sum(t.net_pnl for t in sub)
+        r_sum = sum(t.net_r for t in sub)
+        return {
+            "trades": n,
+            "win_rate": round(wins / n, 4),
+            "expectancy_usd": round(net_sum / n, 4),
+            "expectancy_r": round(r_sum / n, 4),
+            "net_pnl": round(net_sum, 2),
+        }
+
     def build_report(self) -> Dict[str, Any]:
         trades = self.ledger.trades
         tradable_days = (
@@ -697,21 +776,7 @@ class SymbolBacktestV0:
             else "EXPLORATORY_ONLY"
         )
 
-        def _agg(sub: List[TradeRecord]) -> Dict[str, Any]:
-            n = len(sub)
-            if n == 0:
-                return {"trades": 0, "win_rate": 0.0, "expectancy_usd": 0.0, "expectancy_r": 0.0, "net_pnl": 0.0}
-            wins = sum(1 for t in sub if t.net_pnl > 0)
-            net_sum = sum(t.net_pnl for t in sub)
-            r_sum = sum(t.net_r for t in sub)
-            return {
-                "trades": n,
-                "win_rate": round(wins / n, 4),
-                "expectancy_usd": round(net_sum / n, 4),
-                "expectancy_r": round(r_sum / n, 4),
-                "net_pnl": round(net_sum, 2),
-            }
-
+        _agg = self.aggregate_trades
         ending_mtm = self.ledger.mtm_curve[-1][1] if self.ledger.mtm_curve else self.ledger.cash
         neutral_trades = [t for t in trades if t.exit_reason == "VEGAS_NEUTRAL_EXIT"]
 
@@ -736,8 +801,12 @@ class SymbolBacktestV0:
                 "missing_funding_hours": self.ledger.missing_funding_hours,
             },
             "breakdown": {
+                "LONG": _agg([t for t in trades if t.side == 1]),
+                "SHORT": _agg([t for t in trades if t.side == -1]),
                 "BREAKOUT": _agg([t for t in trades if t.signal_type == "BREAKOUT"]),
                 "PULLBACK": _agg([t for t in trades if t.signal_type == "PULLBACK"]),
+                "TAKE_PROFIT": _agg([t for t in trades if t.exit_reason == "TAKE_PROFIT"]),
+                "STOP_LOSS": _agg([t for t in trades if t.exit_reason == "STOP_LOSS"]),
                 "VEGAS_NEUTRAL_EXIT": _agg(neutral_trades),
             },
             "neutral_band_audit": {
@@ -753,7 +822,7 @@ class SymbolBacktestV0:
 
 
 # ============================================================
-# 5. 双标的简单合并报告 + 三项敏感性矩阵运行器
+# 5. 双标的简单合并报告、快照加载与 CLI 入口
 # ============================================================
 def build_simple_merged_report(btc_rep: Dict[str, Any], eth_rep: Dict[str, Any]) -> Dict[str, Any]:
     """两个独立纸面账的简单等时间戳合并汇总（不含联合仓位上限约束）"""
@@ -845,13 +914,35 @@ def run_suite(snapshot_dir: Path, fee_tier: FeeTier, initial_capital: float = 10
     print(pd.DataFrame(summary_rows).to_string(index=False))
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Lighter BTC/ETH v0 frozen backtest + sensitivity suite.")
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run Lighter BTC/ETH v0 frozen backtest or walk-forward suite.")
     parser.add_argument("--snapshot-dir", type=Path, required=True)
     parser.add_argument("--fee-tier", choices=["standard", "premium"], required=True)
     parser.add_argument("--capital", type=float, default=10_000.0)
-    args = parser.parse_args()
-    run_suite(args.snapshot_dir, FeeTier(args.fee_tier), args.capital)
+    parser.add_argument("--walk-forward", action="store_true", help="Run locked-parameter walk-forward (spec v0.1.1).")
+    parser.add_argument("--folds", type=str, default="1-5,5-tail", help="Fold selector, e.g. '1-5,5-tail' or '1,4'.")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Directory to save walk-forward JSON/CSV artifacts.")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.walk_forward:
+        try:
+            from lighter_v0.walk_forward_v0 import run_walk_forward_cli
+        except ImportError:
+            from walk_forward_v0 import run_walk_forward_cli
+
+        run_walk_forward_cli(
+            snapshot_dir=args.snapshot_dir,
+            fee_tier=FeeTier(args.fee_tier),
+            initial_capital=args.capital,
+            folds_arg=args.folds,
+            output_dir=args.output_dir,
+        )
+    else:
+        run_suite(args.snapshot_dir, FeeTier(args.fee_tier), args.capital)
 
 
 if __name__ == "__main__":
