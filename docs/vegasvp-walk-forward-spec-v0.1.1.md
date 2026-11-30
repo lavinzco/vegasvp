@@ -154,4 +154,114 @@ python lighter_v0/backtest_v0.py \
   --fee-tier standard \
   --capital 10000 \
   --walk-forward \
-  --folds 1-5,5-tail
+  --folds 1-5,5-tail \
+  --output-dir <产出目录>
+```
+
+> **补全说明（非官方下载原文）：** 官方下载在上一段命令处截断（无闭合代码围栏，无 `--output-dir`，无第 6 节失败红线与验收列表）。以下自截断处起，按已落地代码 `lighter_v0/walk_forward_v0.py`、`lighter_v0/test_walk_forward_v0.py` 与 `lighter_v0/backtest_v0.py` 的 CLI 补全。若日后有完整官方规格，以官方原文为准；本补全不改冻结参数、成交规则或已落地代码行为。
+
+不加 `--walk-forward` 时，现有全样本路径不变，仍走 `run_suite`。加上该旗标后必须按折调用 `run_window`，不得先跑全样本 `run()` 再切片。`--folds` 默认 `1-5,5-tail`，也接受如 `1,4` 或 `1-5`；`5-tail` 是独立记号，不是数字区间。`--output-dir` 可选；未给时只在标准输出打印失败判定 JSON，不写文件。
+
+走步固定跑四个情景（均用 `entry_bar_sl_mode=pessimistic`）：
+
+- `baseline`：止盈滑点 0，全部成交；同时跑对照窗账本（仅作分布对照，不纳入失败判定）。
+- `tp_slippage=5bps`：止盈滑点 5bps，全部成交；不跑对照窗。
+- `partial_fill=0.7`：止盈滑点 0，部分成交 0.7；不跑对照窗。
+- `partial_fill=0.5`：止盈滑点 0，部分成交 0.5；不跑对照窗。
+
+对照窗与测试窗使用独立的 `SymbolBacktestV0` 实例，都从快照起点连续预热；测试账在测试起点重置为 10,000。窗末未平仓只盯市，不强平。走步报告把 `sample_mode` 覆盖为 `WALK_FORWARD_FOLD`，并写上 `fold_id`、对照/测试窗与是否主折。注意：`build_report()` 仍可能按全样本 `eval_start_ts` 计算 `tradable_days`，不要把该字段读成折长。
+
+元数据写明 `spec_version=v0.1.1`、`base_commit=87177b747ff7c7cb2ce2d6281024f684771c0e7c`，以及占位旗标 `funding_sign_verified_by_human: False`。待补敏感性（不阻塞本期开跑）记为 `entry_slippage` 与 `taker_latency_300ms`。
+
+若提供 `--output-dir`，落地文件为：
+
+- `run_metadata.json`
+- `main_summary_folds_1_5.json`（只含主折 1–5）
+- `tail_comparison_fold_5_vs_5_tail.json`（Fold 5 与 5-tail 对照，不并进主汇总）
+- `failure_judgement.json`
+- 每个情景一个子目录（目录名把 `=` 换成 `_`）：`fold_{折号}_summary.json`，以及测试窗成交 `trades_fold_{折号}_{btc|eth}.csv`
+
+标准输出先打印 `=== FAILURE JUDGEMENT (SPEC v0.1.1) ===`，再打印失败判定 JSON。
+
+---
+
+## 6. 失败标准
+
+过不过关只看主折 Fold 1–5 的测试窗，按标的分开看。对照窗分布不纳入失败判定。Fold 5-Tail 不并进主汇总，也不单独作为通过条件。两本账可以附一份简单相加的合并表，但不能只看合并数字打分。
+
+单条红线与总判定均为三态：`PASS` / `FAIL` / `INCONCLUSIVE_NOT_PASS`。任一红线为 `FAIL`，总判定就是 `FAIL`；否则任一为 `INCONCLUSIVE_NOT_PASS`，总判定就是 `INCONCLUSIVE_NOT_PASS`；仅四条全 `PASS` 才允许汇总为通过。基线缺少任一主折时，总判定直接为 `INCONCLUSIVE_NOT_PASS`，并给出缺失折号。
+
+### 6.1 定义
+
+- **贴近零**：成本后期望 R（`expectancy_r_raw`）小于 `0.02`。
+- **Fold 4 回撤显著恶化**（ETH 测试窗）：盯市最大回撤 `>= 36.610%`（全样本 ETH 回撤 28.610 加 8.0），或 `>=` Fold 1/2/3/5 回撤中位数再加 8.0。
+- 红线 3 去掉最大 1 笔 / 前 3 大赢单时，只剔除 `net_pnl > 0` 的正盈利单，防止少赢单折误删亏损单。
+
+### 6.2 四条红线
+
+均在基线情景上判定（红线 4 另看止盈 5bps 情景）。触及任一即判定验证失败。失败（总判定不是 `PASS`）时必须写明：
+
+> 不能将当前 lighter_v0 视为有效策略；仍不得调整已冻结的 1% / 1.2% / 2.5R / 0.35 LVN，也不得恢复旧草稿或改写回踩/成交规则来硬凑正收益。应先在同一套切分上完成待补的开仓滑点与吃单延迟压力测试，以及资金费符号人工核对，再决定放弃或从底层逻辑重新立项。
+
+即便四条全过，仍须先完成待补开仓滑点/吃单延迟测试与资金费符号人工核对，才能把走步结果当成验证通过后的下一步依据。
+
+**红线 1：ETH 多头在多数主折不稳（`ETH_LONG_UNSTABLE`）**
+
+- 只统计基线 ETH 测试窗中 `side == 1`（多头）的已结算单。
+- 该折 0 笔：记为 `no_trades`，既不计入合格折，也不计入「坏折」。
+- 该折至少 1 笔：计入合格折；若净盈亏 `< 0` 或期望 R 贴近零，则计入坏折。
+- 合格主折不足 3 个：`INCONCLUSIVE_NOT_PASS`（不能宣称多头可重复，整体不得记为通过）。
+- 否则，坏折数达到严格多数（`>= 合格折数 // 2 + 1`）：`FAIL`；否则 `PASS`。
+
+**红线 2：ETH 离开集中盈利月不稳（`ETH_EX_CONCENTRATED_MONTHS_UNSTABLE`）**
+
+集中盈利月（香港时间离场月份）为 `2025-11`、`2026-02`、`2026-10`。
+
+- Fold 4 洁净折检查：ETH 测试窗净盈亏 `< 0`，或回撤达到第 6.1 节的显著恶化阈值，则触发。
+- 残差检查：把五条主折 ETH 已结算单中，离场月份落在集中盈利月的剔除后，若剩余笔数 `> 0` 且剩余净盈亏 `< 0`，则触发。现实现把 `continuous_mtm_dd_recomputed` 固定为 `False`，残差路径不重算连续盯市回撤。
+- 任一触发即为 `FAIL`；若残差笔数为 0，则为 `INCONCLUSIVE_NOT_PASS`；否则 `PASS`。
+
+**红线 3：BTC 持续脆弱（`BTC_PERSISTENTLY_FRAGILE`）**
+
+- 对基线 BTC 测试窗全部已结算单（不区分多空）做判定。
+- 净盈亏 `< 0` 或期望 R 贴近零，记为坏折。0 笔折的期望 R 为 0，因此会被记成 `near_zero` / 坏折（与红线 1 对 ETH 多头 0 笔的处理不同，现实现如此，不要自行「修掉」）。
+- 若该折原始净盈亏 `> 0`，但去掉最大 1 笔正盈利单或前 3 大正盈利单后变成 `< 0`，记为翻转为负。
+- 坏折达到 3 个，或任一主折因去掉正盈利单而翻转为负：`FAIL`；否则 `PASS`。本条没有单独的 `INCONCLUSIVE_NOT_PASS` 分支。
+
+**红线 4：叠加成交压力（`EDGE_ERODED_UNDER_EXECUTION_STRESS`）**
+
+- 本期必测 `tp_slippage=5bps`。若该情景缺失或缺少任一主折：`INCONCLUSIVE_NOT_PASS`。
+- 在止盈 5bps 情景下，BTC 或 ETH 若有至少 3 个主折测试窗净盈亏 `<= 0`：`FAIL`；否则 `PASS`。
+- `partial_fill=0.7` 与 `partial_fill=0.5` 必须跑并写入审计表，但**不触发**本条红线。
+- 开仓滑点与吃单延迟（如 300ms）列为同一套切分上的后续项，不阻塞本期开跑；补测后按本条同样的「至少 3 个主折非正」口径判定。
+
+---
+
+## 7. 验收测试
+
+官方测试文件为 `lighter_v0/test_walk_forward_v0.py`（7 个用例），与原有 `test_v0_engine.py`（13 个用例）一起构成 20 个离线用例。仓库没有 `lighter_v0/__init__.py`，不要为此虚构文件。仓库根目录直接跑 `pytest -v lighter_v0/test_v0_engine.py lighter_v0/test_walk_forward_v0.py` 会报找不到 `lighter_v0` 模块。可用：
+
+```text
+# 引擎测试（在 lighter_v0/ 下）
+pytest -v test_v0_engine.py
+
+# 走步测试（在仓库根目录）
+PYTHONPATH=<仓库根目录> pytest -v lighter_v0/test_walk_forward_v0.py
+
+# 合计 20 个
+PYTHONPATH=<仓库根目录>:<仓库根目录>/lighter_v0 pytest -v lighter_v0/test_v0_engine.py lighter_v0/test_walk_forward_v0.py
+```
+
+现有走步用例覆盖：
+
+1. 冻结参数未改：1% / 1.2% / 2.5R / LVN 0.35，以及 169 / 288 / 288 / 40 / 中性平仓开启。
+2. 窗口左闭右开，折界成交不重复计数；主折 1–4 的测试终点等于下一折测试起点。
+3. 测试窗重置账本为 10,000，不带入对照窗持仓；`sample_mode=WALK_FORWARD_FOLD`。
+4. 窗末未平仓计入盯市，不写入已结算次数；缺失 `test_end - 15m` 时回退到实际纳入窗口的最后一根。
+5. 测试起点必须从快照起点连续预热，禁止测试起点冷启动。
+6. 红线三态，以及 BTC 只剔除正盈利单（夹具上 `net_pnl_ex_top3_wins == -90.0`）。
+7. `--folds 1-5,5-tail` 解析后含 5-tail，但 5-tail 的 `is_main_fold` 为假，不计入主折。
+
+官方测试尚未覆盖「`--walk-forward` 不会退化成全样本再切片」。现实现是按折调用 `run_window`，不是先 `run()` 再切，但没有对应回归用例；本补全不为此补测试文件。
+
+本文件与本次改动都不是实盘授权，也不是改参授权。
